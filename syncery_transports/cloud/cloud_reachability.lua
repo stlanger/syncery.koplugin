@@ -60,7 +60,8 @@
 --   deps.persist_ip    function(host, ip)            optional    (save across sessions)
 --   deps.initial_ip    string                        optional    (seed from persistence)
 --   deps.initial_host  string                        optional
---   deps.ttl           number  default 300   verdict freshness window (s)
+--   deps.ttl           number  default 300   positive verdict freshness (s)
+--   deps.negative_ttl  number  default 3     negative verdict freshness (s)
 --   deps.probe_timeout number  default 2     bounded connect (s)
 --   deps.poll_interval number  default 0.25  gap between non-blocking polls (s)
 --   deps.ip_ttl        number  default 1800  re-resolve the cached IP after (s)
@@ -77,7 +78,9 @@ CloudReachability.__index = CloudReachability
 
 local Reachability = require("syncery_transports/cloud/reachability")
 
-local DEFAULT_TTL           = 300     -- a reachable/unreachable verdict is trusted this long
+local DEFAULT_TTL           = 300     -- positive evidence stays fresh
+local DEFAULT_NEGATIVE_TTL  = 3       -- retry as Wi-Fi settles after resume
+local DNS_FAILURE_REFRESH_INTERVAL = 300 -- do not amplify blocking DNS on retry
 local DEFAULT_PROBE_TIMEOUT = 2       -- the non-blocking connect gives up after this
 local DEFAULT_POLL_INTERVAL = 0.25    -- gap between instant select(0) polls
 local DEFAULT_IP_TTL        = 1800    -- re-resolve the cached IP after this (catches a moved server)
@@ -105,6 +108,7 @@ function CloudReachability.new(deps)
     self.schedule      = deps.schedule
     self.persist_ip    = deps.persist_ip
     self.ttl           = deps.ttl           or DEFAULT_TTL
+    self.negative_ttl  = deps.negative_ttl  or DEFAULT_NEGATIVE_TTL
     self.probe_timeout = deps.probe_timeout or DEFAULT_PROBE_TIMEOUT
     self.poll_interval = deps.poll_interval or DEFAULT_POLL_INTERVAL
     self.ip_ttl        = deps.ip_ttl        or DEFAULT_IP_TTL
@@ -132,14 +136,21 @@ end
 -- Verdict read (instant, never blocks) -- THE GATE the callers use.
 -- ----------------------------------------------------------------------------
 
+--- Freshness interval for the current verdict (also used by debug logging).
+function CloudReachability:verdict_ttl()
+    return self.verdict == "unreachable" and self.negative_ttl or self.ttl
+end
+
 --- Is the cloud server reachable right now?  Reads the cached verdict; on a
 --- stale/unknown verdict it kicks off a background non-blocking probe (so a
 --- later retry gets a firm answer) and meanwhile DEFERS -- except when no IP is
 --- cached yet, where it fails OPEN to let a first transfer seed the IP.
 --- @return boolean
 function CloudReachability:is_reachable()
+    -- A failed probe right after resume is NOT evidence for a five-minute
+    -- outage. The existing Wi-Fi backoff only retries for 120 seconds.
     local fresh = self.verdict_at ~= nil
-        and self.now() < self.verdict_at + self.ttl
+        and self.now() < self.verdict_at + self:verdict_ttl()
 
     if self.verdict == "reachable"   and fresh then return true  end
     if self.verdict == "unreachable" and fresh then return false end
@@ -295,12 +306,12 @@ function CloudReachability:_start_probe()
 
     self.cached_port = port
     debug_probe(self, "start")
-    local handle = self.connect_start(self.cached_ip, port)
+    local handle, err = self.connect_start(self.cached_ip, port)
     if not handle then
         -- Could not even begin the connect -> treat as unreachable.
         self.verdict    = "unreachable"
         self.verdict_at = self.now()
-        debug_probe(self, "connect_start_failed", "connect_start returned nil")
+        debug_probe(self, "connect_start_failed", tostring(err or "connect_start returned nil"))
         return
     end
 
@@ -345,7 +356,12 @@ function CloudReachability:_finish_probe(verdict)
         local host, port = Reachability.host_port_for(
             type(self.get_server) == "function" and self.get_server() or nil
         )
-        if host and type(self.resolve) == "function" then
+        -- The shorter negative TTL must not turn the existing synchronous
+        -- DNS recovery into a lookup on every failed TCP retry.
+        if host and type(self.resolve) == "function"
+                and (not self.last_failure_dns_refresh
+                    or self.now() >= self.last_failure_dns_refresh + DNS_FAILURE_REFRESH_INTERVAL) then
+            self.last_failure_dns_refresh = self.now()
             debug_probe(self, "dns_refresh_start", "probe_failed")
             local ok, refreshed_ip = pcall(self.resolve, host)
             if ok and refreshed_ip and refreshed_ip ~= "" then
@@ -382,6 +398,7 @@ end
 
 
 CloudReachability.DEFAULT_TTL           = DEFAULT_TTL
+CloudReachability.DEFAULT_NEGATIVE_TTL  = DEFAULT_NEGATIVE_TTL
 CloudReachability.DEFAULT_PROBE_TIMEOUT = DEFAULT_PROBE_TIMEOUT
 CloudReachability.DEFAULT_POLL_INTERVAL = DEFAULT_POLL_INTERVAL
 CloudReachability.DEFAULT_IP_TTL        = DEFAULT_IP_TTL

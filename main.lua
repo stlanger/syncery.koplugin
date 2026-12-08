@@ -1088,15 +1088,19 @@ function Syncery:init()
     if _cr_sok and _cr_socket then
         _cr_resolve = function(host) return _cr_socket.dns.toip(host) end
         _cr_connect_start = function(ip, port)
-            local s = _cr_socket.tcp()
-            if not s then return nil end
+            local s, socket_err = _cr_socket.tcp()
+            if not s then return nil, socket_err end
             s:settimeout(0)                       -- non-blocking connect
             local r, err = s:connect(ip, port)
-            -- in-progress reports "timeout"/"Operation already in progress";
-            -- an immediate hard error means we cannot probe this target.
-            if r == nil and err ~= "timeout"
-                    and err ~= "Operation already in progress" then
-                s:close(); return nil
+            -- Non-blocking connect can report EINPROGRESS in several forms,
+            -- depending on LuaSocket / the platform's strerror strings.
+            local why = type(err) == "string" and err:lower() or ""
+            if not r and why ~= "timeout"
+                    and why ~= "operation already in progress"
+                    and why ~= "operation now in progress"
+                    and why ~= "operation in progress"
+                    and why ~= "einprogress" and why ~= "ealready" then
+                s:close(); return nil, err
             end
             return s
         end
@@ -3658,7 +3662,7 @@ function Syncery:_isCloudReachable()
             if _G.SYNCERY_DEBUG_LOG then
                 _G.SYNCERY_DEBUG_LOG.cloud_reachability_gate(false, ok, link_connected,
                     self._cloud_reachability and self._cloud_reachability.verdict,
-                    nil, self._cloud_reachability and self._cloud_reachability.ttl,
+                    nil, self._cloud_reachability and self._cloud_reachability:verdict_ttl(),
                     self._cloud_reachability and self._cloud_reachability.probing,
                     self._cloud_reachability and self._cloud_reachability.cached_host,
                     self._cloud_reachability and self._cloud_reachability.cached_ip,
@@ -3676,11 +3680,11 @@ function Syncery:_isCloudReachable()
     end
 
     local cr = self._cloud_reachability
-    local age = cr.verdict_at and (cr.now() - cr.verdict_at) or nil
     local reachable = cr:is_reachable()
+    local age = cr.verdict_at and (cr.now() - cr.verdict_at) or nil
     if _G.SYNCERY_DEBUG_LOG then
         _G.SYNCERY_DEBUG_LOG.cloud_reachability_gate(reachable, ok, link_connected,
-            cr.verdict, age, cr.ttl, cr.probing, cr.cached_host, cr.cached_ip, cr.cached_port)
+            cr.verdict, age, cr:verdict_ttl(), cr.probing, cr.cached_host, cr.cached_ip, cr.cached_port)
     end
     return reachable
 end
