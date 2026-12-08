@@ -3286,22 +3286,48 @@ function Syncery:onNetworkConnected()
     if self._cloud_reachability then
         self._cloud_reachability:on_network_connected()
     end
-    -- Liveness for the session pull: the NetworkMgr rerun callbacks that
-    -- open/resume register are LOSSY upstream (a second registration during a
-    -- pending connect is EBUSY-dropped; the connected-but-not-online state
-    -- calls beforeWifiAction with NO callback; nothing survives a book
-    -- switch).  This broadcast fires regardless of which callback survived --
-    -- so if this session still owes its open-moment pull, restart the window
-    -- countdown and (re)arm the pull slot here.  Also covers Wi-Fi raised BY
-    -- HAND while the book idled offline (independent review).
-    if not self.destroyed and self._session_pull_pending
-            and self:_isCloudPullReady() then
-        self:_extendSessionJumpWindow()
-        self:_schedule("_open_cloud_pull", 0.5, function()
-            local s = self:getCurrentState()
-            if s then self:_doCloudUpload(s) end
-        end)
+    -- Every connection transition is a bidirectional sync opportunity,
+    -- including Wi-Fi manually enabled after reading offline in an already
+    -- reconciled session. Reuse the existing open/resume pull timer slot.
+    if self.destroyed or not self:_isCloudPullReady() then return end
+    if self._session_pull_pending then
+        self:_extendSessionJumpWindow() -- preserve the existing resume baseline
     end
+
+    local tries_left = 36
+    local function sync_connected_book()
+        if self.destroyed or self.blocking_autosave
+                or not self:_isCloudPullReady() then
+            return
+        end
+        local state = self:getCurrentState()
+        if not state or not self:_isFileTypeSynced(state.file) then return end
+
+        -- Don't force a save during a jump or while another save is active.
+        -- Retry across UI ticks (at most 72 seconds, including a 60s prompt).
+        if self.is_saving or self.sync_state == "syncing"
+                or self._active_sync_box or self:_isAutosaveBlocked() then
+            if tries_left > 0 then
+                tries_left = tries_left - 1
+                self:_schedule("_open_cloud_pull", 2, sync_connected_book)
+            end
+            return
+        end
+
+        -- Flush even a page turn / annotation whose debounce has not fired
+        -- yet. _save is local-only with trigger_sync=false; the progress
+        -- engine only advances the timestamp when the position changed.
+        -- Do not re-arm a stale session baseline after hours offline.
+        self:_save({
+            silent = true, trigger_sync = false, force = true,
+            trigger = "network_connected",
+        })
+        state = self:getCurrentState()
+        -- A freshly raised link may still be settling. The existing
+        -- reachability gate/backoff handles that without waking the radio.
+        if state then self:_doCloudUpload(state) end
+    end
+    self:_schedule("_open_cloud_pull", 0.5, sync_connected_book)
 end
 function Syncery:onNetworkDisconnected()
     if self._cloud_reachability then
