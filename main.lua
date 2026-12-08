@@ -237,6 +237,7 @@ local WizardPresenter = require("syncery_ui/wizard_presenter")
 local JumpToast       = require("syncery_ui/jump_toast")
 local ActionBar       = require("syncery_ui/action_bar")
 local JumpPolicy      = require("syncery_ui/jump_policy")
+local SYNC_DECISION_SECONDS = 60  -- jump and reload confirmations
 local Notify          = require("syncery_ui/notify")
 local ToastWidget     = require("syncery_ui/toast_widget")
 local WizardWindow    = require("syncery_ui/wizard_window")
@@ -1868,7 +1869,7 @@ function Syncery:_promptJump(opts)
     -- In "ask" mode, invite via the NON-blocking bottom action bar (view
     -- module + button touch zone, syncery_ui/action_bar.lua), NOT a toast:
     -- the reader keeps paging while the invitation is up. Tap [Jump] to go;
-    -- timeout (12s) = Stay (safe default -- a missed invite leaves the page
+    -- timeout (60s) = Stay (safe default -- a missed invite leaves the page
     -- unchanged). "See all positions" lives in the status panel, not here.
     -- `_active_sync_box` is reused as the single-prompt re-entry guard.
     self._active_sync_box = true
@@ -1942,7 +1943,7 @@ function Syncery:_promptJump(opts)
     end
 
     -- Non-touch devices (e.g. Kindle 3, 5-way only): the action bar's [Jump] is
-    -- a touch zone with no key path, and its 12s auto-dismiss would expire
+    -- a touch zone with no key path, and its auto-dismiss would expire
     -- before a key user could act -- so the invite is both unreachable and too
     -- brief. Use a focusable, no-timeout ButtonDialog with both choices labelled
     -- instead. Touch (and hybrid) devices keep the non-blocking action bar.
@@ -2011,9 +2012,8 @@ function Syncery:_promptJump(opts)
         button_label = JumpToast.actionLabel(),
         on_action    = jump,
         on_timeout   = stay,
-        seconds      = 12,
-        show_close   = true,  -- [✕] = Stay now (runs on_timeout = stay), instead
-                              -- of waiting out the 12s dwell
+        seconds      = SYNC_DECISION_SECONDS,
+        show_close   = true,  -- [✕] = Stay now (runs on_timeout = stay)
     })
     return true
 end
@@ -2893,7 +2893,8 @@ function Syncery:_maybeOfferReload()
         text = text,
         button_label = _("Reload"),
         on_action = do_reload,
-        seconds = 12,  -- all action bars share a uniform 12s dwell
+        seconds = SYNC_DECISION_SECONDS,
+        show_close = true,  -- dismiss now without reloading
         lane = 1,
     })
 end
